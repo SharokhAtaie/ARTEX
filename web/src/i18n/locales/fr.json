@@ -2984,5 +2984,6 @@
   "waived": "Dérogé",
   "{mode} policy": "{mode} policy",
   "Editor conversion failed: {error}": "Editor conversion failed: {error}",
-  "present without worker receipt": "présent sans reçu du worker"
+  "present without worker receipt": "présent sans reçu du worker",
+  "JS review example": "Exemple de revue JS"
 }

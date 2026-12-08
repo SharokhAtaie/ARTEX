@@ -21,6 +21,7 @@ import type {
   WorkflowRecord,
   WorkflowValidationError,
 } from "@/lib/types";
+import { jsReviewWorkflowExample } from "@/lib/workflow-examples";
 
 const emptyDefinition = (): WorkflowDefinition => ({
   api_version: "artex/workflow/v1",
@@ -120,7 +121,7 @@ function ObjectiveEditor({
 }) {
   const caps = objective.capabilities ?? {};
   const mcpTools = (capabilities?.mcp ?? []).flatMap((server) =>
-    server.tools.map((tool) => `mcp__${server.name}__${tool}`),
+    (server.tools ?? []).map((tool) => `mcp__${server.name}__${tool}`),
   );
   const allTools = [...new Set([...(capabilities?.tools ?? []).map((tool) => tool.key), ...mcpTools])].sort();
   const allSkills = (capabilities?.skills ?? []).map((skill) => skill.name).sort();
@@ -495,6 +496,14 @@ export default function WorkflowsPage() {
     setDefinition(emptyDefinition());
   };
 
+  const startJSReviewExample = () => {
+    setSelectedID(null);
+    setRecord(null);
+    setTasks([]);
+    setRawMode("json");
+    setDefinition(structuredClone(jsReviewWorkflowExample));
+  };
+
   const selectRecord = (item: WorkflowRecord) => {
     setSelectedID(item.id);
     setRecord(item);
@@ -686,6 +695,10 @@ export default function WorkflowsPage() {
           <Button variant="outline" onClick={() => fileRef.current?.click()}>
             <FileUp className="size-4" />
             {t("Import")}
+          </Button>
+          <Button variant="outline" onClick={startJSReviewExample}>
+            <WorkflowIcon className="size-4" />
+            {t("JS review example")}
           </Button>
           <Button onClick={startNew}>
             <Plus className="size-4" />

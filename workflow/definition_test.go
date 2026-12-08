@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -195,6 +196,20 @@ func TestValidateInputsAppliesDefaultsAndRejectsUnknownValues(t *testing.T) {
 	}
 	if _, err := ValidateInputs(d.Inputs, map[string]any{}); err == nil {
 		t.Fatal("missing required input accepted")
+	}
+}
+
+func TestJSReviewWorkflowExampleParses(t *testing.T) {
+	raw, err := os.ReadFile("../docs/examples/js-review.workflow.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse js-review example: %v", err)
+	}
+	if definition.ID != "js-review" || len(definition.Objectives) != 3 || definition.Policy.Mode != "strict" {
+		t.Fatalf("unexpected js-review example: id=%q objectives=%d mode=%q", definition.ID, len(definition.Objectives), definition.Policy.Mode)
 	}
 }
 

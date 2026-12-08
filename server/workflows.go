@@ -656,7 +656,11 @@ func (s *Server) workflowCapabilitySummary(w http.ResponseWriter, _ *http.Reques
 	}
 	mcpSummary := make([]map[string]any, 0, len(mcps))
 	for _, server := range mcps {
-		mcpSummary = append(mcpSummary, map[string]any{"id": server.ID, "name": server.Name, "enabled": server.Enabled, "transport": server.Transport, "tools": server.Tools})
+		toolNames := append([]string(nil), server.Tools...)
+		if toolNames == nil {
+			toolNames = []string{}
+		}
+		mcpSummary = append(mcpSummary, map[string]any{"id": server.ID, "name": server.Name, "enabled": server.Enabled, "transport": server.Transport, "tools": toolNames})
 	}
 	worker, _ := pg.GetAgentByKey("worker")
 	visibleSkills := map[string]bool{}

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -281,3 +282,25 @@ func TestWorkflowYAMLImportAndTaskInputValidation(t *testing.T) {
 }
 
 func boolHTTPPtr(v bool) *bool { return &v }
+
+func TestJSReviewWorkflowExampleCapabilitiesResolve(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), WithSandbox(nil, "off"))
+	defer stopTestServer(t, s, cancel)
+	raw, err := os.ReadFile("../docs/examples/js-review.workflow.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition, err := workflow.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := s.validateWorkflowReferences(definition); len(errs) != 0 {
+		t.Fatalf("js-review example has unavailable capabilities: %v", errs)
+	}
+}

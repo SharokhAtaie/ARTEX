@@ -2984,5 +2984,6 @@
   "waived": "Được miễn trừ",
   "{mode} policy": "{mode} policy",
   "Editor conversion failed: {error}": "Editor conversion failed: {error}",
-  "present without worker receipt": "có tệp nhưng không có biên nhận worker"
+  "present without worker receipt": "có tệp nhưng không có biên nhận worker",
+  "JS review example": "Ví dụ đánh giá JS"
 }

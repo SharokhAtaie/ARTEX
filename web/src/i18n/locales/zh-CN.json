@@ -2984,5 +2984,6 @@
   "waived": "已豁免",
   "{mode} policy": "{mode} policy",
   "Editor conversion failed: {error}": "Editor conversion failed: {error}",
-  "present without worker receipt": "存在但没有 worker 收据"
+  "present without worker receipt": "存在但没有 worker 收据",
+  "JS review example": "JS 审查示例"
 }

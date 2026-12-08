@@ -2984,5 +2984,6 @@
   "waived": "Feragat edildi",
   "{mode} policy": "{mode} policy",
   "Editor conversion failed: {error}": "Editor conversion failed: {error}",
-  "present without worker receipt": "worker makbuzu olmadan mevcut"
+  "present without worker receipt": "worker makbuzu olmadan mevcut",
+  "JS review example": "JS inceleme örneği"
 }
