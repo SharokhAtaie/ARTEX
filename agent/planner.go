@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/workflow"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -51,6 +52,9 @@ type Planner struct {
 	// with a per-run data envelope (field=lessons) and appends it after the
 	// rendered system prompt. The server renders the text from outcome records.
 	lessonsBlock string
+	// workflowSnapshot is the immutable task methodology snapshot. It constrains
+	// planner-created intents and is rendered as compact derived state per round.
+	workflowSnapshot *workflow.TaskSnapshot
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -121,6 +125,9 @@ func (p *Planner) SetConstraintInject(fn func() bool) { p.injectConstraints = fn
 // frames it as data. The server renders it from outcome records; it is never
 // editable through the prompt UI.
 func (p *Planner) SetLessonsBlock(block string) { p.lessonsBlock = block }
+
+// SetWorkflowSnapshot supplies the immutable methodology attached to this task.
+func (p *Planner) SetWorkflowSnapshot(snapshot *workflow.TaskSnapshot) { p.workflowSnapshot = snapshot }
 
 // wantConstraints reports whether constraint injection is enabled (default yes).
 func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || p.injectConstraints() }
@@ -596,6 +603,36 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
 	tsx.SetTriageClient(p.triage)
+	var workflowState *workflow.State
+	var workflowObserved workflow.Observation
+	if p.workflowSnapshot != nil {
+		snapshot := *p.workflowSnapshot
+		taskValues := map[string]any{"workspace": "<this task's ARTEX workspace>", "description": rootDesc, "goal": goal}
+		state, observed, err := collectWorkflowState(snapshot, ts, taskID, p.workDir, taskValues)
+		if err != nil {
+			return false, "", fmt.Errorf("workflow state unavailable; planning fails closed: %w", err)
+		}
+		workflowState, workflowObserved = &state, observed
+		tsx.SetWorkflowSnapshot(&snapshot)
+		tsx.SetWorkflowState(workflowState)
+		tsx.SetWorkflowAdmission(func(objectiveID string) error {
+			current, currentObserved, err := collectWorkflowState(snapshot, ts, taskID, p.workDir, taskValues)
+			if err != nil {
+				return fmt.Errorf("workflow state unavailable: %w", err)
+			}
+			return workflowIntentAdmission(snapshot, current, currentObserved, objectiveID)
+		})
+		tsx.SetWorkflowGoalCheck(func(checkCtx context.Context, objectiveID string) error {
+			if err := checkCtx.Err(); err != nil {
+				return err
+			}
+			_, currentObserved, err := collectWorkflowState(snapshot, ts, taskID, p.workDir, taskValues)
+			if err != nil {
+				return fmt.Errorf("workflow state unavailable: %w", err)
+			}
+			return workflowGoalCheck(snapshot, objectiveID, currentObserved)
+		})
+	}
 	// The host's finding recorder owns the live capture; prove_goal checks bound
 	// traffic_refs against it. No checker means finding proofs are refused.
 	if c, ok := p.findingRecorder.(TrafficCaptureChecker); ok {
@@ -614,10 +651,32 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	}
 	// Domain tools + the basic default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
 	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultTools(p.workDir)...)
+	plannerDomainTools := tsx.DropCoverageTools(tsx.PlannerTools())
+	base := append(plannerDomainTools, defaultTools(p.workDir)...)
+	strictWorkflow := p.workflowSnapshot != nil && p.workflowSnapshot.EffectivePolicy().Mode == "strict"
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	if strictWorkflow {
+		// The planner creates/judges intents; it cannot perform undeclared
+		// external work in a strict workflow. That stays on scoped worker intents.
+		ctx = WithWorkflowCapabilityScope(ctx, WorkflowCapabilityScope{})
+	}
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
 	defer cleanup()
+	if strictWorkflow {
+		allowed := make(map[string]bool, len(plannerDomainTools))
+		for _, tool := range plannerDomainTools {
+			allowed[tool.Name()] = true
+		}
+		filtered := make([]actool.CoreTool, 0, len(tools))
+		for _, tool := range tools {
+			if allowed[tool.Name()] {
+				filtered = append(filtered, tool)
+			}
+		}
+		tools = filtered
+		def.Deferred, def.GlobalNames = nil, nil
+		def.Unlock, def.UnlockSkill, def.SkillIndex = actool.NewUnlockSet(), nil, ""
+	}
 	// The key situation (just-finished intents + the pre-fetched full graph) goes into
 	// [this round's user input] (see input below); the system prompt keeps only the
 	// static planning body. Moving it out keeps the system prompt stable across rounds,
@@ -627,6 +686,9 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// One envelope (one fresh nonce) per user message (#124, F3).
 	env := newDataEnvelope()
 	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewDataFor(ctx, true), env)
+	if p.workflowSnapshot != nil && workflowState != nil {
+		situational += renderPlannerWorkflowState(*p.workflowSnapshot, *workflowState, workflowObserved, env)
+	}
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
@@ -661,17 +723,31 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
 	observedProvider := &planningProvider{Provider: p.prov, budget: budgetRound.Meter}
+	plannerTools := withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert)
+	if strictWorkflow {
+		allowed := make(map[string]bool, len(plannerDomainTools))
+		for _, tool := range plannerDomainTools {
+			allowed[tool.Name()] = true
+		}
+		filtered := make([]actool.CoreTool, 0, len(plannerTools))
+		for _, tool := range plannerTools {
+			if allowed[tool.Name()] {
+				filtered = append(filtered, tool)
+			}
+		}
+		plannerTools = filtered
+	}
 	opts := agentcore.Options{
 		Provider:        observedProvider,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert), // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
+		Tools:           plannerTools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
-		EnableWebSearch:       p.webSearch.Enabled,
+		EnableWebSearch:       p.webSearch.Enabled && !strictWorkflow,
 		WebSearchBackend:      p.webSearch.Backend,
 		BraveSearchAPIKey:     p.webSearch.BraveKey,
 		TavilySearchAPIKey:    p.webSearch.TavilyKey,

@@ -759,6 +759,9 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	if t == nil || len(agentKeys) == 0 {
 		return false
 	}
+	if t.HasWorkflow && (t.WorkflowSnapshot == nil || t.WorkflowLoadError != "") {
+		return false
+	}
 	state := t.llmStateSnapshot()
 	unboundReady := false
 	if len(state.ProfileIDs) > 0 {
@@ -798,6 +801,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
+	wk.SetWorkflowSnapshot(t.WorkflowSnapshot)
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetTriageClient(s.triageClient()) // advisory dedup on report_finding (nil = off)
 	s.applyTriageThreshold()             // stored suppression threshold (cheap, idempotent)
@@ -813,6 +817,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // operation-constraint injection into the worker (configurable, on by default)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
+	pl.SetWorkflowSnapshot(t.WorkflowSnapshot)
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetTriageClient(s.triageClient()) // the planner registers findings too (wrap-up paths)
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
@@ -832,6 +837,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// default; shadow logs what would be shown, inject appends the block.
 	s.wireTaskLessons(t, wk, pl)
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
+	main.SetWorkflowSnapshot(t.WorkflowSnapshot)
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)

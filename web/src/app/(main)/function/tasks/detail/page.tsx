@@ -65,6 +65,7 @@ import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { WorkflowTab } from "./_tabs/workflow-tab";
 
 const TABS = [
   { value: "sessions", label: t("Sessions") },
@@ -248,10 +249,14 @@ function TaskDetailInner() {
   const id = searchParams.get("id") ?? "";
   const [state, dispatch] = React.useReducer(taskDetailReducer, initialTaskDetailState);
   const { task, paused, loaded } = state.detail;
+  const tabs = React.useMemo(
+    () => (task?.has_workflow ? [...TABS, { value: "workflow", label: t("Workflow") }] : TABS),
+    [task?.has_workflow],
+  );
   const [tab, setTab] = useQueryState(
     "tab",
     "sessions",
-    TABS.map((tab) => tab.value),
+    tabs.map((tabItem) => tabItem.value),
   );
   const { pendingSummary, profiles } = state;
   const interceptPendingCount = pendingSummary.total;
@@ -535,7 +540,7 @@ function TaskDetailInner() {
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">
-            {TABS.map((tabItem) => (
+            {tabs.map((tabItem) => (
               <TabsTrigger key={tabItem.value} value={tabItem.value}>
                 {tabItem.label}
                 {tabItem.value === "intercept" && interceptPendingCount > 0 && (
@@ -584,6 +589,11 @@ function TaskDetailInner() {
         <TabsContent value="report" className="mt-0">
           <ReportTab taskId={id} />
         </TabsContent>
+        {task?.has_workflow && (
+          <TabsContent value="workflow" className="mt-0">
+            <WorkflowTab taskId={id} />
+          </TabsContent>
+        )}
       </div>
     </Tabs>
   );

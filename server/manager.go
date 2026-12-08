@@ -28,6 +28,7 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/traffic/rewrite"
+	"github.com/Autumn-27/artex/workflow"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -71,6 +72,9 @@ type Task struct {
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner heartbeat trigger interval (seconds)
 	PlanQuietMode        bool                   `json:"plan_quiet_mode"`        // planner quiet-mode switch (#86), editable mid-run
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // asset coverage feature switch (fixed at creation, on by default)
+	HasWorkflow          bool                   `json:"has_workflow"`
+	WorkflowSnapshot     *workflow.TaskSnapshot `json:"-"`
+	WorkflowLoadError    string                 `json:"-"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -1174,6 +1178,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		PlanQuietMode:   pt.PlanQuietMode,
 		CoverageEnabled: pt.CoverageEnabled,
+		HasWorkflow:     pt.HasWorkflow,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), TargetGuard: guard.NewTargetOnly(ic), notify: make(chan struct{}, 1),
 		interceptor: ic,
@@ -1184,6 +1189,18 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 
 func (m *Manager) taskFromPG(pt *pgdb.Task) *Task {
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	if pt.HasWorkflow {
+		snapshot, _, err := m.pg.GetTaskWorkflowSnapshot(pt.ID)
+		if err != nil {
+			t.WorkflowLoadError = err.Error()
+			log.Printf("[workflow] task %s snapshot load failed; task agent runtime is disabled: %v", t.ID, err)
+		} else if snapshot == nil {
+			t.WorkflowLoadError = "attached workflow snapshot is missing"
+			log.Printf("[workflow] task %s has a workflow marker without a snapshot; task agent runtime is disabled", t.ID)
+		} else {
+			t.WorkflowSnapshot = snapshot
+		}
+	}
 	t.assessmentIdentity = m.taskUserAgents[t.ID]
 	return t
 }
@@ -1283,7 +1300,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t := m.taskFromPG(pt)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID

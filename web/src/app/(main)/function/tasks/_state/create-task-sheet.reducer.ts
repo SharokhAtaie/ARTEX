@@ -31,6 +31,9 @@ export type CreateTaskForm = {
   description: string;
   goal: string;
   selectedTemplateID: number | null;
+  workflowID: number | null;
+  workflowInputs: Record<string, unknown>;
+  workflowMode: "adaptive" | "strict";
   sourceTaskIDs: string[];
   companyIDs: number[];
   llmProfileIDs: string[];
@@ -95,6 +98,9 @@ export const initialCreateTaskForm: CreateTaskForm = {
   description: "",
   goal: "",
   selectedTemplateID: null,
+  workflowID: null,
+  workflowInputs: {},
+  workflowMode: "adaptive",
   sourceTaskIDs: [],
   companyIDs: [],
   llmProfileIDs: [],

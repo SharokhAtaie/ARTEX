@@ -136,6 +136,8 @@ import type {
   TaskArchiveState,
   TaskCategory,
   TaskStatus,
+  WorkflowRecord,
+  WorkflowValueSchema,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useActiveCompanyID } from "@/stores/company/company-store";
@@ -3166,6 +3168,130 @@ function CategoryManagementSheet({
   );
 }
 
+function WorkflowInputField({
+  name,
+  schema,
+  value,
+  required,
+  onChange,
+}: {
+  name: string;
+  schema: WorkflowValueSchema;
+  value: unknown;
+  required: boolean;
+  onChange: (value: unknown) => void;
+}) {
+  const inputId = React.useId();
+  const [jsonText, setJsonText] = React.useState(() =>
+    JSON.stringify(value ?? schema.default ?? (schema.type === "array" ? [] : {}), null, 2),
+  );
+  React.useEffect(
+    () => setJsonText(JSON.stringify(value ?? schema.default ?? (schema.type === "array" ? [] : {}), null, 2)),
+    [value, schema.default, schema.type],
+  );
+  const label = `${name}${required ? " *" : ""}${schema.secret ? ` · ${t("secret")}` : ""}`;
+  const secretHint = schema.secret ? (
+    <span className="text-xs text-muted-foreground">
+      {t(
+        "Encrypted at rest and redacted from planner/worker context; secret values cannot be mapped into objective inputs.",
+      )}
+    </span>
+  ) : null;
+  const primitiveEnum =
+    schema.enum?.every((option) => ["string", "number", "boolean"].includes(typeof option)) ?? false;
+  if (schema.type === "boolean") {
+    return (
+      <div className="flex items-center gap-2 text-sm">
+        <Checkbox
+          id={inputId}
+          checked={value === true || (value === undefined && schema.default === true)}
+          onCheckedChange={(checked) => onChange(checked === true)}
+        />
+        <Label htmlFor={inputId}>{label}</Label>
+        {secretHint}
+      </div>
+    );
+  }
+  if (schema.enum?.length && primitiveEnum) {
+    const parseEnumValue = (raw: string): unknown => {
+      if (schema.type === "number" || schema.type === "integer") return raw === "" ? undefined : Number(raw);
+      if (schema.type === "boolean") return raw === "true";
+      return raw;
+    };
+    return (
+      <div className="grid gap-1.5 text-sm">
+        <Label htmlFor={inputId} className="font-medium">
+          {label}
+        </Label>
+        <select
+          id={inputId}
+          className="h-9 rounded-md border bg-background px-2"
+          value={String(value ?? schema.default ?? "")}
+          onChange={(event) => onChange(parseEnumValue(event.target.value))}
+        >
+          <option value="">{t("Choose a value")}</option>
+          {schema.enum.map((option) => (
+            <option key={String(option)} value={String(option)}>
+              {String(option)}
+            </option>
+          ))}
+        </select>
+        {schema.description && <span className="text-xs text-muted-foreground">{schema.description}</span>}
+        {secretHint}
+      </div>
+    );
+  }
+  if (schema.type === "object" || schema.type === "array") {
+    return (
+      <div className="grid gap-1.5 text-sm">
+        <Label htmlFor={inputId} className="font-medium">
+          {label}
+        </Label>
+        <Textarea
+          id={inputId}
+          rows={4}
+          className="font-mono text-xs"
+          value={jsonText}
+          onChange={(event) => setJsonText(event.target.value)}
+          onBlur={() => {
+            try {
+              onChange(JSON.parse(jsonText));
+            } catch {
+              toast.error(t("Workflow input {name} must be valid JSON", { name }));
+            }
+          }}
+        />
+        {schema.description && <span className="text-xs text-muted-foreground">{schema.description}</span>}
+        {secretHint}
+      </div>
+    );
+  }
+  const numeric = schema.type === "number" || schema.type === "integer";
+  let inputType: "number" | "password" | "text" = numeric ? "number" : "text";
+  if (schema.secret) inputType = "password";
+  return (
+    <div className="grid gap-1.5 text-sm">
+      <Label htmlFor={inputId} className="font-medium">
+        {label}
+      </Label>
+      <Input
+        id={inputId}
+        type={inputType}
+        value={value == null ? String(schema.default ?? "") : String(value)}
+        onChange={(event) => {
+          if (numeric) {
+            onChange(event.target.value === "" ? undefined : Number(event.target.value));
+            return;
+          }
+          onChange(event.target.value);
+        }}
+      />
+      {schema.description && <span className="text-xs text-muted-foreground">{schema.description}</span>}
+      {secretHint}
+    </div>
+  );
+}
+
 function CreateTaskSheet({
   tasks,
   categories,
@@ -3185,6 +3311,9 @@ function CreateTaskSheet({
     description,
     goal,
     selectedTemplateID,
+    workflowID,
+    workflowInputs,
+    workflowMode,
     sourceTaskIDs,
     companyIDs,
     llmProfileIDs,
@@ -3198,6 +3327,8 @@ function CreateTaskSheet({
     credentials,
   } = form;
   const { profiles, companies } = state.options;
+  const [workflows, setWorkflows] = React.useState<WorkflowRecord[]>([]);
+  const selectedWorkflow = workflows.find((item) => item.id === workflowID) ?? null;
   const { pending: creating } = state.requests.create;
   // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
   const { pending: uploading } = state.requests.upload;
@@ -3217,7 +3348,21 @@ function CreateTaskSheet({
       .companies()
       .then((next) => dispatch({ type: "companiesLoaded", companies: next }))
       .catch(() => dispatch({ type: "companiesLoaded", companies: [] }));
+    api
+      .workflows()
+      .then(setWorkflows)
+      .catch(() => setWorkflows([]));
   }, []);
+
+  function initialWorkflowInputs(record: WorkflowRecord | null): Record<string, unknown> {
+    const schema = record?.definition.inputs;
+    if (!schema || schema.type !== "object") return {};
+    const values: Record<string, unknown> = {};
+    for (const [name, property] of Object.entries(schema.properties ?? {})) {
+      if (property.default !== undefined) values[name] = property.default;
+    }
+    return values;
+  }
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3246,6 +3391,15 @@ function CreateTaskSheet({
   async function createTask() {
     if (!description.trim() || !goal.trim()) {
       toast.error(t("Please fill in the description and goal"));
+      return;
+    }
+    const requiredWorkflowInputs = selectedWorkflow?.definition.inputs?.required ?? [];
+    const missingWorkflowInput = requiredWorkflowInputs.find((key) => {
+      const value = workflowInputs[key];
+      return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
+    });
+    if (missingWorkflowInput) {
+      toast.error(t("Workflow input {name} is required", { name: missingWorkflowInput }));
       return;
     }
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
@@ -3281,6 +3435,9 @@ function CreateTaskSheet({
             note: c.note?.trim() ?? "",
           }))
           .filter((c) => c.domain !== "" && c.username !== ""),
+        workflowId: workflowID ?? undefined,
+        workflowInputs: workflowID == null ? undefined : workflowInputs,
+        workflowMode: workflowID == null ? undefined : workflowMode,
       });
       toast.success(t("Task created"));
       dispatch({ type: "taskCreated" });
@@ -3336,6 +3493,88 @@ function CreateTaskSheet({
               }}
               portalContainer={sheetContentRef}
             />
+            <div className="grid gap-3 rounded-lg border p-4">
+              <label className="grid gap-1.5 text-sm">
+                <span className="font-medium">{t("Workflow")}</span>
+                <select
+                  className="h-9 rounded-md border bg-background px-2"
+                  value={workflowID == null ? "" : String(workflowID)}
+                  onChange={(event) => {
+                    const selected = workflows.find((item) => item.id === Number(event.target.value)) ?? null;
+                    const inputs = initialWorkflowInputs(selected);
+                    setField({
+                      workflowID: selected?.id ?? null,
+                      workflowInputs: inputs,
+                      workflowMode: selected?.definition.policy.mode ?? "adaptive",
+                      ...(selected?.definition.goal && !goal.trim() ? { goal: selected.definition.goal } : {}),
+                    });
+                  }}
+                >
+                  <option value="">{t("Standard autonomous task")}</option>
+                  {workflows
+                    .filter((item) => item.definition.enabled)
+                    .map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name} · {item.definition.policy.mode} · v{item.definition.version}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              {selectedWorkflow && (
+                <div className="grid gap-3">
+                  <p className="text-sm text-muted-foreground">{selectedWorkflow.description}</p>
+                  <label className="grid gap-1.5 text-sm">
+                    <span className="font-medium">{t("Execution policy")}</span>
+                    <select
+                      className="h-9 rounded-md border bg-background px-2"
+                      value={workflowMode}
+                      onChange={(event) => setField({ workflowMode: event.target.value as "adaptive" | "strict" })}
+                    >
+                      <option value="adaptive">{t("Adaptive — explore relevant additional work")}</option>
+                      <option value="strict">{t("Strict — only declared objective work")}</option>
+                    </select>
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    {t("Workflow progress is independent from target investigation coverage.")}
+                  </p>
+                  {selectedWorkflow.definition.inputs?.type === "object" &&
+                    Object.entries(selectedWorkflow.definition.inputs.properties ?? {}).map(([name, schema]) => (
+                      <WorkflowInputField
+                        key={name}
+                        name={name}
+                        schema={schema}
+                        required={selectedWorkflow.definition.inputs?.required?.includes(name) ?? false}
+                        value={workflowInputs[name]}
+                        onChange={(value) => setField({ workflowInputs: { ...workflowInputs, [name]: value } })}
+                      />
+                    ))}
+                  <div className="rounded-md bg-muted/50 p-3 text-xs">
+                    <div className="font-medium">{t("Declared capabilities")}</div>
+                    {selectedWorkflow.definition.objectives.map((objective) => {
+                      const caps = objective.capabilities;
+                      return (
+                        <div key={objective.id} className="mt-1 text-muted-foreground">
+                          {objective.id}:{" "}
+                          {[
+                            ...(caps?.required_tools ?? []),
+                            ...(caps?.tools ?? []),
+                            ...(caps?.required_skills ?? []),
+                            ...(caps?.skills ?? []),
+                            ...(caps?.mcp_servers ?? []),
+                            ...(caps?.mcp_tools ?? []),
+                          ].join(", ") || t("No specific capabilities")}
+                        </div>
+                      );
+                    })}
+                    <div className="mt-2 text-muted-foreground">
+                      {t(
+                        "A Workflow can request capabilities but cannot grant them; existing ARTEX agent visibility and security gates still apply.",
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
             <div className="grid gap-2">
               <Label htmlFor="name">{t("Name (optional)")}</Label>
               <Input
@@ -3584,10 +3823,13 @@ function CreateTaskSheet({
                   <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">
                     <Checkbox
                       id="seed-first-intent"
-                      checked={seedFirstIntent}
+                      checked={workflowID != null ? false : seedFirstIntent}
+                      disabled={workflowID != null}
                       onCheckedChange={(v) => setField({ seedFirstIntent: !!v })}
                     />
-                    {t("Dispatch the first intent directly (description + goal)")}
+                    {workflowID != null
+                      ? t("The workflow planner generates the first objective intent")
+                      : t("Dispatch the first intent directly (description + goal)")}
                   </label>
                   <p className="text-muted-foreground text-xs">
                     {t(

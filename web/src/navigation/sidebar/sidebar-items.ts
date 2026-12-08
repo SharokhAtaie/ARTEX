@@ -22,6 +22,7 @@ import {
   Sparkles,
   Target,
   Terminal,
+  Workflow,
   Wrench,
 } from "lucide-react";
 
@@ -79,6 +80,7 @@ export const sidebarItems: NavGroup[] = [
     label: t("Engagements"),
     items: [
       { id: "tasks", title: t("Tasks"), url: "/function/tasks", icon: Target },
+      { id: "workflows", title: t("Workflows"), url: "/function/workflows", icon: Workflow },
       { id: "findings", title: t("Findings"), url: "/function/findings", icon: Bug },
       { id: "assets", title: t("Assets"), url: "/function/assets", icon: Network },
       { id: "sync", title: t("Asset Sync"), url: "/function/sync", icon: FolderSync },

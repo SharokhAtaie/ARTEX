@@ -110,6 +110,7 @@ import type {
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
+  TaskWorkflowStatus,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -126,6 +127,10 @@ import type {
   TrafficStreamDirection,
   TrafficStreamPage,
   UsageStats,
+  WorkflowCapabilitySummary,
+  WorkflowDefinition,
+  WorkflowRecord,
+  WorkflowValidationResult,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -379,6 +384,9 @@ export const api = {
     interceptRules?: AssetInterceptRuleInput[];
     credentials?: TaskCredentialInput[];
     targetGate?: boolean; // omitted = backend default (on for scoped tasks); false = explicit opt-out
+    workflowId?: number;
+    workflowInputs?: Record<string, unknown>;
+    workflowMode?: "adaptive" | "strict";
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -396,6 +404,9 @@ export const api = {
       intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
       credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
       target_gate: input.targetGate, // undefined is dropped by JSON.stringify: the backend then defaults it on for scoped tasks
+      workflow_id: input.workflowId,
+      workflow_inputs: input.workflowInputs,
+      workflow_mode: input.workflowMode,
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
@@ -426,6 +437,40 @@ export const api = {
     input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">>,
   ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
+  workflows: () => get<{ workflows: WorkflowRecord[] }>("/workflows").then((r) => arr(r.workflows)),
+  workflow: (id: number) => get<WorkflowRecord>(`/workflows/${id}`),
+  workflowCapabilities: () => get<WorkflowCapabilitySummary>("/workflows/capabilities"),
+  validateWorkflow: (source: string) => post<WorkflowValidationResult>("/workflows/validate", { source }),
+  importWorkflow: (source: string) => post<WorkflowRecord>("/workflows/import", { source }),
+  createWorkflow: (definition: WorkflowDefinition) => post<WorkflowRecord>("/workflows", definition),
+  updateWorkflow: (id: number, definition: WorkflowDefinition) => put<WorkflowRecord>(`/workflows/${id}`, definition),
+  cloneWorkflow: (id: number, input: { id: string; name: string }) =>
+    post<WorkflowRecord>(`/workflows/${id}/clone`, input),
+  deleteWorkflow: (id: number) => del<{ deleted: number }>(`/workflows/${id}`),
+  workflowTasks: (id: number) => get<{ task_ids: string[] }>(`/workflows/${id}/tasks`).then((r) => arr(r.task_ids)),
+  taskWorkflow: (id: string) => get<TaskWorkflowStatus>(`/tasks/${encodeURIComponent(id)}/workflow`),
+  waiveWorkflowObjective: (taskId: string, objectiveId: string, reason: string) =>
+    post<{ objective_id: string; waived: boolean }>(
+      `/tasks/${encodeURIComponent(taskId)}/workflow/objectives/${encodeURIComponent(objectiveId)}/waive`,
+      { reason },
+    ),
+  workflowExport: async (id: number, format: "yaml" | "json"): Promise<string> => {
+    if (MOCK) return JSON.stringify((await api.workflow(id)).definition, null, 2);
+    const res = await apiFetch(`/workflows/${id}/export?format=${format}`);
+    const body = await res.text();
+    if (!res.ok) throw new ApiError(body || t("Export failed"), res.status);
+    return body;
+  },
+  workflowExportDraft: async (source: string, format: "yaml" | "json"): Promise<string> => {
+    if (MOCK) return source;
+    const res = await apiFetch(`/workflows/export?format=${format}`, {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    });
+    const body = await res.text();
+    if (!res.ok) throw new ApiError(body || t("Export failed"), res.status);
+    return body;
+  },
   updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number, llmRotate?: boolean) =>
     put<{
       id: string;

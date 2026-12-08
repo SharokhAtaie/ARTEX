@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/workflow"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -167,7 +168,12 @@ type ToolSet struct {
 	// workBase is the data directory the run directories live in, the base of the
 	// file tools (defaultTools). ingest_bbot opens its file through the run's working
 	// directory below it; empty = the tool refuses every path.
-	workBase string
+	workBase            string
+	workflowSnapshot    *workflow.TaskSnapshot
+	workflowState       *workflow.State
+	workflowObjectiveID string
+	workflowAdmission   func(objectiveID string) error
+	workflowGoalCheck   func(ctx context.Context, objectiveID string) error
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -277,6 +283,18 @@ func (t *ToolSet) SetFactTraffic(FactTrafficLookup) {}
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
+
+func (t *ToolSet) SetWorkflowSnapshot(snapshot *workflow.TaskSnapshot) { t.workflowSnapshot = snapshot }
+
+func (t *ToolSet) SetWorkflowState(state *workflow.State) { t.workflowState = state }
+
+func (t *ToolSet) SetWorkflowObjectiveID(id string) { t.workflowObjectiveID = id }
+
+func (t *ToolSet) SetWorkflowAdmission(fn func(objectiveID string) error) { t.workflowAdmission = fn }
+
+func (t *ToolSet) SetWorkflowGoalCheck(fn func(ctx context.Context, objectiveID string) error) {
+	t.workflowGoalCheck = fn
+}
 
 // SetStatefulGuard wires the per-engine stateful target guard so graph_overview
 // and lease_status can inspect live per-host mutation leases for this task.
@@ -1365,17 +1383,18 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem is one exploration direction of an add_intent batch/single call.
 type intentItem struct {
-	NotBefore    string            `json:"not_before"`
-	Summary      string            `json:"summary"`
-	AssetIDs     []json.RawMessage `json:"asset_ids"`
-	ParentIDs    []json.RawMessage `json:"parent_ids"`
-	Priority     int               `json:"priority"`
-	HypothesisID json.RawMessage   `json:"hypothesis_id"`
-	NewEvidence  string            `json:"new_evidence"`
-	ReopenReason string            `json:"reopen_reason"`
-	Gains        []json.RawMessage `json:"gains"`
-	Consumes     []json.RawMessage `json:"consumes"`
-	WaitForLease bool              `json:"wait_for_lease,omitempty"`
+	NotBefore           string            `json:"not_before"`
+	Summary             string            `json:"summary"`
+	AssetIDs            []json.RawMessage `json:"asset_ids"`
+	ParentIDs           []json.RawMessage `json:"parent_ids"`
+	Priority            int               `json:"priority"`
+	HypothesisID        json.RawMessage   `json:"hypothesis_id"`
+	NewEvidence         string            `json:"new_evidence"`
+	ReopenReason        string            `json:"reopen_reason"`
+	Gains               []json.RawMessage `json:"gains"`
+	Consumes            []json.RawMessage `json:"consumes"`
+	WaitForLease        bool              `json:"wait_for_lease,omitempty"`
+	WorkflowObjectiveID string            `json:"workflow_objective_id,omitempty"`
 }
 
 // addOneIntent creates one intent node, links its upstream lineage, and returns the id.
@@ -1387,6 +1406,17 @@ type intentItem struct {
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
+	}
+	objectiveID := strings.TrimSpace(it.WorkflowObjectiveID)
+	if t.workflowSnapshot != nil {
+		if t.workflowAdmission == nil {
+			return 0, fmt.Errorf("workflow state is unavailable; intent admission fails closed")
+		}
+		if err := t.workflowAdmission(objectiveID); err != nil {
+			return 0, err
+		}
+	} else if objectiveID != "" {
+		return 0, fmt.Errorf("workflow_objective_id requires an attached workflow")
 	}
 	if err := t.checkClosedHypothesis(it); err != nil {
 		return 0, err
@@ -1435,6 +1465,11 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
+	if t.workflowSnapshot != nil && objectiveID != "" {
+		payload["workflow_id"] = t.workflowSnapshot.Definition.ID
+		payload["workflow_version"] = t.workflowSnapshot.Definition.Version
+		payload["workflow_objective_id"] = objectiveID
+	}
 	if it.NotBefore != "" {
 		payload["not_before"] = it.NotBefore
 	}
@@ -1481,18 +1516,19 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.\n"+
 		"Stateful targets: check mutation_leases / lease_status before dispatching a competing mutating intent on an already-leased host (prefer read-only work, wait, or kill_work if stale).",
 		obj(map[string]any{
-			"intents":        map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
-			"summary":        str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
-			"not_before":     str("Optional RFC3339 time; do not execute this intent before it is due."),
-			"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
-			"priority":       intp("priority 0-10, default 5"),
-			"hypothesis_id":  idp("optional: hypothesis node id this intent tests"),
-			"new_evidence":   str("required when reopening a closed hypothesis"),
-			"reopen_reason":  str("required when reopening a closed hypothesis"),
-			"gains":          map[string]any{"type": "array", "description": "capabilities this intent aims to acquire (capability ids or {verb,object} objects)", "items": map[string]any{}},
-			"consumes":       map[string]any{"type": "array", "description": "capabilities this intent depends on (capability ids or {verb,object} objects)", "items": map[string]any{}},
-			"wait_for_lease": map[string]any{"type": "boolean", "description": "set true when queuing a mutating intent intentionally onto a host with an active mutation lease so the worker calls wait_for_lease first"},
+			"intents":               map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
+			"summary":               str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
+			"asset_ids":             map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
+			"not_before":            str("Optional RFC3339 time; do not execute this intent before it is due."),
+			"parent_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
+			"priority":              intp("priority 0-10, default 5"),
+			"hypothesis_id":         idp("optional: hypothesis node id this intent tests"),
+			"new_evidence":          str("required when reopening a closed hypothesis"),
+			"reopen_reason":         str("required when reopening a closed hypothesis"),
+			"gains":                 map[string]any{"type": "array", "description": "capabilities this intent aims to acquire (capability ids or {verb,object} objects)", "items": map[string]any{}},
+			"consumes":              map[string]any{"type": "array", "description": "capabilities this intent depends on (capability ids or {verb,object} objects)", "items": map[string]any{}},
+			"wait_for_lease":        map[string]any{"type": "boolean", "description": "set true when queuing a mutating intent intentionally onto a host with an active mutation lease so the worker calls wait_for_lease first"},
+			"workflow_objective_id": str("optional objective identifier from the attached Workflow; ARTEX validates prerequisites before accepting the intent"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1736,23 +1772,33 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("prove_goal refused: finding %d cannot close goal %d (%s). The finding remains recorded and visible; bind at least one verified traffic_ref matching the finding's asset via bind_finding_traffic, or for non-HTTP goals prove with a fact backed by a recorded operator message. Goal %d stays open.", ev, goal, check.Reason, goal)), nil
 				}
 			}
+			var workflowGoal struct {
+				WorkflowID  string `json:"workflow_id"`
+				Version     string `json:"workflow_version"`
+				ObjectiveID string `json:"workflow_objective_id"`
+			}
+			_ = json.Unmarshal(goalNode.Payload, &workflowGoal)
+			if workflowGoal.ObjectiveID != "" {
+				if t.workflowSnapshot == nil || workflowGoal.WorkflowID != t.workflowSnapshot.Definition.ID || workflowGoal.Version != t.workflowSnapshot.Definition.Version {
+					return actool.Errorf("prove_goal refused: workflow objective identity does not match the immutable task snapshot"), nil
+				}
+				if t.workflowGoalCheck == nil {
+					return actool.Errorf("prove_goal refused: workflow requirement evaluator is unavailable; objective remains open"), nil
+				}
+				if err := t.workflowGoalCheck(ctx, workflowGoal.ObjectiveID); err != nil {
+					return actool.Errorf("prove_goal refused: workflow objective requirements are not satisfied: " + err.Error()), nil
+				}
+			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
-			// Each time a goal is marked met, check whether [all goals] of this task are
-			// met; if so, automatically judge the task complete (set GoalMet) — no need to
-			// rely on the model explicitly calling goal_met.
+			// Each time a goal is marked met, check whether all required goals are met.
+			// Optional workflow objectives remain visible, but do not hold task completion.
 			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
-				allMet := true
-				for _, g := range goals {
-					if g.State != "met" {
-						allMet = false
-						break
-					}
-				}
-				if allMet {
+				allRequiredMet, requiredCount := requiredWorkflowGoalsMet(goals)
+				if allRequiredMet && requiredCount > 0 {
 					t.GoalMet = true
-					t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", len(goals), goal)
-					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task are met — the task is automatically judged complete", goal)), nil
+					t.Reason = fmt.Sprintf("all %d required goals are met (last triggered by goal %d)", requiredCount, goal)
+					return actool.Text(fmt.Sprintf("goal %d marked met; all required goals of this task are met — the task is automatically judged complete", goal)), nil
 				}
 			}
 			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
@@ -1762,7 +1808,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 func (t *ToolSet) goalMet() actool.CoreTool {
 	return t.writeExpTool("goal_met", "[End the entire task immediately] — call only when you are sure [all of the task's goals are truly met and it is complete overall] (note: the task as a [whole]; having met just one goal / one flag / one finding [does not count] — in that case mark that goal with prove_goal). ⚠️ It is NOT for \"ending this planning round\": if there is no new intent to dispatch this round, or you're waiting on worker output, [just end the round — do NOT call this tool] (0 intents is a perfectly normal outcome). Prefer prove_goal to prove goals one by one; goal_met is only a means to skip per-goal proofs and complete the task globally.",
 		obj(map[string]any{"reason": str("grounds for completion (must be evidence that the goals are truly met, not a round-ending reason like 'no new directions this round')")}, "reason"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
 			// goal_met ends the task only when no goal node is open (#124, F5). A task
@@ -1776,14 +1822,29 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("goal_met refused: the goals of this task could not be read (" + err.Error() + "); the task stays open"), nil
 			}
-			open := 0
+			open, required := 0, 0
 			for _, g := range goals {
+				if workflow.IsOptionalGoalPayload(g.Payload) {
+					continue
+				}
+				required++
 				if g.State != "met" {
 					open++
 				}
 			}
 			if open > 0 {
-				return actool.Errorf(fmt.Sprintf("goal_met refused: %d of %d goals of this task are still open; the task stays open. Prove each one with prove_goal(goal_id, evidence_id, reason): the task completes automatically when its last goal is marked met.", open, len(goals))), nil
+				if required == len(goals) {
+					return actool.Errorf(fmt.Sprintf("goal_met refused: %d of %d goals of this task are still open; the task stays open. Prove each one with prove_goal(goal_id, evidence_id, reason): the task completes automatically when its last goal is marked met.", open, len(goals))), nil
+				}
+				return actool.Errorf(fmt.Sprintf("goal_met refused: %d of %d required goals are still open; optional workflow objectives do not block task completion. Prove each required goal with prove_goal(goal_id, evidence_id, reason).", open, required)), nil
+			}
+			if t.workflowSnapshot != nil {
+				if t.workflowGoalCheck == nil {
+					return actool.Errorf("goal_met refused: workflow requirement evaluator is unavailable; the task stays open"), nil
+				}
+				if err := t.workflowGoalCheck(ctx, ""); err != nil {
+					return actool.Errorf("goal_met refused: the workflow is incomplete: " + err.Error()), nil
+				}
 			}
 			t.GoalMet = true
 			t.Reason = a.Reason
@@ -2912,7 +2973,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.networkAccess(), t.graphOverview(), t.leaseStatus(), t.waitForLease(), t.listFindings(), t.listFacts(), t.nodeDetail(), t.knowledgeLookup(),
+		t.graphOverview(), t.leaseStatus(), t.waitForLease(), t.listFindings(), t.listFacts(), t.nodeDetail(), t.knowledgeLookup(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.upsertHypothesis(), t.recordCapability(), t.addIntent(), t.reportPlanningWait(), t.listPlanningContinuations(), t.proveGoal(), t.goalMet(),

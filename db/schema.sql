@@ -666,16 +666,38 @@ CREATE TABLE IF NOT EXISTS task_templates (
     category_id     BIGINT REFERENCES task_categories(id) ON DELETE SET NULL,
     -- Preset snapshot of task-level intercept/allow rules (AssetInterceptRuleInput array); poured into the new task when the template is applied.
     intercept_rules JSONB NOT NULL DEFAULT '[]',
+    kind        TEXT NOT NULL DEFAULT 'template' CHECK (kind IN ('template','workflow')),
+    workflow_id TEXT,
+    workflow_definition JSONB,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Backfills old databases (already released; add columns with IF NOT EXISTS).
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL;
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS intercept_rules JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'template';
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS workflow_id TEXT;
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS workflow_definition JSONB;
+ALTER TABLE task_templates DROP CONSTRAINT IF EXISTS task_templates_kind_check;
+ALTER TABLE task_templates ADD CONSTRAINT task_templates_kind_check CHECK (kind IN ('template','workflow'));
 CREATE INDEX IF NOT EXISTS idx_task_templates_updated ON task_templates(updated_at DESC, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_templates_workflow_id ON task_templates(workflow_id) WHERE kind='workflow';
 DROP TRIGGER IF EXISTS trg_task_templates_upd ON task_templates;
 CREATE TRIGGER trg_task_templates_upd BEFORE UPDATE ON task_templates
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- A task's workflow snapshot is immutable and derived objective status lives in
+-- the existing exploration graph. Secret input values are sealed with
+-- AES-256-GCM; artifact bytes remain in ARTEX's existing per-intent workspaces.
+CREATE TABLE IF NOT EXISTS task_workflows (
+    task_id       BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    definition_id BIGINT REFERENCES task_templates(id) ON DELETE SET NULL,
+    snapshot      JSONB NOT NULL,
+    secret_inputs TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_workflows_definition ON task_workflows(definition_id, task_id)
+    WHERE definition_id IS NOT NULL;
 
 -- Direct, read-only task context inheritance. Relations are intentionally not
 -- recursive: a task sees only the source tasks explicitly chosen at creation.

@@ -36,6 +36,7 @@ import (
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/server/perm"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/artex/workflow"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -83,10 +84,6 @@ type Server struct {
 	// the production keys. Tests set unique keys so a shared database is left alone.
 	authHashKey    string
 	authVersionKey string
-	// sessions backs session tokens; nil uses m.pg (sessionStore). sessCache
-	// limits session row reads and last_seen_at writes.
-	sessions  sessionStore
-	sessCache sessionCache
 
 	// Test-only seams for the model URL guard (pgListModels, testLLM). All remain zero/nil in
 	// production (strict public-only default; only exact host:port entries in
@@ -826,7 +823,6 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/auth/init", perm.Public, s.authInit)
 	s.handle(mux, "POST /api/auth/login", perm.Public, s.authLogin)
 	s.handle(mux, "POST /api/auth/change-password", perm.Public, s.authChangePassword)
-	s.handle(mux, "POST /api/auth/logout", perm.Public, s.authLogout)
 
 	s.handle(mux, "GET /api/health", perm.Public, s.health)
 	s.handle(mux, "GET /api/ready", perm.Public, s.ready)
@@ -847,7 +843,21 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/task-templates", perm.Authenticated, s.pgCreateTaskTemplate)
 	s.handle(mux, "PATCH /api/task-templates/{id}", perm.Authenticated, s.pgUpdateTaskTemplate)
 	s.handle(mux, "DELETE /api/task-templates/{id}", perm.Authenticated, s.pgDeleteTaskTemplate)
+	s.handle(mux, "GET /api/workflows", perm.Authenticated, s.listWorkflows)
+	s.handle(mux, "GET /api/workflows/capabilities", perm.Authenticated, s.workflowCapabilitySummary)
+	s.handle(mux, "POST /api/workflows/validate", perm.Authenticated, s.validateWorkflow)
+	s.handle(mux, "POST /api/workflows/import", perm.Authenticated, s.importWorkflow)
+	s.handle(mux, "POST /api/workflows/export", perm.Authenticated, s.exportWorkflowDefinition)
+	s.handle(mux, "POST /api/workflows", perm.Authenticated, s.createWorkflow)
+	s.handle(mux, "GET /api/workflows/{id}", perm.Authenticated, s.getWorkflow)
+	s.handle(mux, "PUT /api/workflows/{id}", perm.Authenticated, s.updateWorkflow)
+	s.handle(mux, "DELETE /api/workflows/{id}", perm.Authenticated, s.deleteWorkflow)
+	s.handle(mux, "GET /api/workflows/{id}/tasks", perm.Authenticated, s.workflowTasks)
+	s.handle(mux, "GET /api/workflows/{id}/export", perm.Authenticated, s.exportWorkflow)
+	s.handle(mux, "POST /api/workflows/{id}/clone", perm.Authenticated, s.cloneWorkflow)
 	s.handle(mux, "GET /api/tasks/{id}", perm.Authenticated, s.getTask)
+	s.handle(mux, "GET /api/tasks/{id}/workflow", perm.Authenticated, s.taskWorkflowStatus)
+	s.handle(mux, "POST /api/tasks/{id}/workflow/objectives/{objective_id}/waive", perm.Authenticated, s.waiveTaskWorkflowObjective)
 	s.handle(mux, "GET /api/tasks/{id}/outcome", perm.Authenticated, s.taskOutcome)
 	s.handle(mux, "GET /api/tasks/{id}/egress", perm.Authenticated, s.taskEgress)
 	s.handle(mux, "GET /api/tasks/{id}/lessons", perm.Authenticated, s.taskLessons)
@@ -1908,21 +1918,24 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
-	CategoryID           *int64   `json:"category_id,omitempty"`
-	Description          string   `json:"description"`
-	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
-	TimeoutSeconds       int      `json:"timeout_seconds"`
-	LLMRotate            *bool    `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
-	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
-	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
-	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
-	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
-	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
+	Name                 string         `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
+	CategoryID           *int64         `json:"category_id,omitempty"`
+	Description          string         `json:"description"`
+	Goal                 string         `json:"goal"`
+	WorkflowID           int64          `json:"workflow_id,omitempty"`
+	WorkflowInputs       map[string]any `json:"workflow_inputs,omitempty"`
+	WorkflowMode         string         `json:"workflow_mode,omitempty"`
+	LLMProfileID         *int64         `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
+	LLMProfileIDs        []int64        `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
+	SourceTaskIDs        []string       `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
+	CompanyIDs           []int64        `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
+	TimeoutSeconds       int            `json:"timeout_seconds"`
+	LLMRotate            *bool          `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
+	PlanHeartbeatSeconds int            `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
+	PlanQuietMode        *bool          `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
+	TargetGate           *bool          `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
+	SeedFirstIntent      *bool          `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
+	CoverageEnabled      *bool          `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	// InterceptRules: task-level asset interception/allow rules (entered at creation, stored in task_intercept_rules, never the global table).
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	// Credentials: test accounts declared at creation (#3). An empty password means
@@ -1938,9 +1951,67 @@ type taskCredentialReq struct {
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxWorkflowRequestBytes)
 	var req createTaskReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		writeErr(w, 400, "bad json: request must contain one object")
+		return
+	}
+	var workflowSnapshotRaw json.RawMessage
+	if req.WorkflowID < 0 {
+		writeErr(w, 400, "workflow_id must be positive")
+		return
+	}
+	if req.WorkflowMode != "" && req.WorkflowMode != "adaptive" && req.WorkflowMode != "strict" {
+		writeErr(w, http.StatusBadRequest, "workflow_mode must be adaptive or strict")
+		return
+	}
+	if req.WorkflowID > 0 {
+		selected, err := s.m.PG().GetWorkflowDefinition(req.WorkflowID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if selected == nil {
+			writeErr(w, http.StatusBadRequest, "selected workflow does not exist")
+			return
+		}
+		if !selected.Definition.Enabled {
+			writeErr(w, http.StatusBadRequest, db.ErrWorkflowDisabled.Error())
+			return
+		}
+		if req.SeedFirstIntent != nil && *req.SeedFirstIntent {
+			writeErr(w, http.StatusBadRequest, "seed_first_intent is unavailable with a Workflow; the existing planner must generate workflow-associated intents")
+			return
+		}
+		if errs := s.validateWorkflowReferences(selected.Definition); len(errs) != 0 {
+			writeErr(w, http.StatusBadRequest, errs.Error())
+			return
+		}
+		snapshot, err := workflow.NewTaskSnapshot(selected.Definition, req.WorkflowInputs)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		snapshot.PolicyMode = req.WorkflowMode
+		workflowSnapshotRaw, err = json.Marshal(snapshot)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "workflow snapshot could not be encoded")
+			return
+		}
+		if strings.TrimSpace(req.Goal) == "" {
+			req.Goal = selected.Definition.Goal
+			if strings.TrimSpace(req.Goal) == "" {
+				req.Goal = "Complete the " + selected.Definition.Name + " workflow"
+			}
+		}
+	} else if len(req.WorkflowInputs) > 0 || req.WorkflowMode != "" {
+		writeErr(w, http.StatusBadRequest, "workflow_inputs and workflow_mode require workflow_id")
 		return
 	}
 	if strings.TrimSpace(req.Description) == "" {
@@ -1998,10 +2069,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
-		CoverageEnabled: req.CoverageEnabled,
-		InterceptRules:  interceptRules,
-		LLMRotate:       req.LLMRotate,
-		TargetGate:      req.TargetGate,
+		CoverageEnabled:      req.CoverageEnabled,
+		InterceptRules:       interceptRules,
+		LLMRotate:            req.LLMRotate,
+		TargetGate:           req.TargetGate,
+		WorkflowDefinitionID: req.WorkflowID,
+		WorkflowSnapshot:     workflowSnapshotRaw,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -2239,6 +2312,10 @@ func (s *Server) seed(t *Task, text string) {
 // origin fact (RelDerivedFrom) so it still traces back to a fact node. Best-effort —
 // a failure just falls back to the normal planner-driven flow.
 func (s *Server) seedFirstIntent(t *Task) {
+	if t != nil && t.HasWorkflow {
+		log.Printf("[seed] task %s: skipping direct seed intent because an attached Workflow requires the existing planner to generate objective-associated intents", t.ID)
+		return
+	}
 	summary := fmt.Sprintf("Complete the task goal: %s (task: %s)", t.Goal, t.Description)
 	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, nil, "seed")
 	if err != nil {
@@ -4794,7 +4871,6 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 				emit(a)
 			})
 			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
-			gctx = s.engine.withTaskSandbox(gctx, t.ID)
 			s.engine.BeginLLMCall(t.ID)
 			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
@@ -4874,6 +4950,11 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 	switch {
 	case strings.HasPrefix(m, "intent") || strings.HasPrefix(lower, "intent"):
 		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(m, "intent"), "intent"))
+		if t.HasWorkflow {
+			_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": "Operator requested: " + text}, 0, "active", "human", nil)
+			t.Notify()
+			return "Workflow task: request recorded as a planner hint. The existing planner must create any workflow-associated intent."
+		}
 		_, _ = t.Store.AddIntent(map[string]any{"summary": text}, 9, nil, "human")
 		return "Injected one high-priority intent: " + text
 	case strings.HasPrefix(m, "hint") || strings.HasPrefix(lower, "hint"):

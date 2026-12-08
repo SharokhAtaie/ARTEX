@@ -14,6 +14,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/workflow"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -101,7 +102,8 @@ type Worker struct {
 	// lessonsBlock is the raw RSI evidence block. Empty = off. Execute() frames
 	// it with a per-run data envelope (field=lessons) and appends it after the
 	// rendered system prompt. The server renders the text from outcome records.
-	lessonsBlock string
+	lessonsBlock     string
+	workflowSnapshot *workflow.TaskSnapshot
 }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
@@ -143,6 +145,9 @@ func (w *Worker) SetNoaEnabled(fn func() bool) { w.noaEnabledFn = fn }
 // SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
 // send no cap and let the endpoint decide. Read per run, like nonStreaming.
 func (w *Worker) SetMaxTokens(fn func() int) { w.maxTokensFn = fn }
+
+// SetWorkflowSnapshot supplies the immutable methodology attached to this task.
+func (w *Worker) SetWorkflowSnapshot(snapshot *workflow.TaskSnapshot) { w.workflowSnapshot = snapshot }
 
 func (w *Worker) maxTokens() int {
 	if w.maxTokensFn == nil {
@@ -595,6 +600,51 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTriageClient(w.triage)
+	workflowObserved := workflow.Observation{}
+	workflowObjectiveID := ""
+	var strictWorkflowObjective *workflow.Objective
+	workflowTaskValues := map[string]any{"workspace": "<this intent's working directory>"}
+	if w.workflowSnapshot != nil {
+		tsx.SetWorkflowSnapshot(w.workflowSnapshot)
+		var workflowIntent struct {
+			WorkflowID  string `json:"workflow_id"`
+			Version     string `json:"workflow_version"`
+			ObjectiveID string `json:"workflow_objective_id"`
+		}
+		_ = json.Unmarshal(intent.Payload, &workflowIntent)
+		workflowObjectiveID = workflowIntent.ObjectiveID
+		if workflowObjectiveID != "" && (workflowIntent.WorkflowID != w.workflowSnapshot.Definition.ID || workflowIntent.Version != w.workflowSnapshot.Definition.Version) {
+			return "", tsx.Writes(), fmt.Errorf("workflow intent identity does not match the immutable task snapshot")
+		}
+		if workflowObjectiveID == "" && (workflowIntent.WorkflowID != "" || workflowIntent.Version != "") {
+			return "", tsx.Writes(), fmt.Errorf("unassociated workflow intent contains a forged workflow identity")
+		}
+		if w.workflowSnapshot.EffectivePolicy().Mode == "strict" {
+			if objective, ok := workflowObjective(w.workflowSnapshot, workflowObjectiveID); ok {
+				strictWorkflowObjective = &objective
+			} else if workflowObjectiveID == "" && w.workflowSnapshot.AllowsAdditionalIntents() {
+				additional := workflowAdditionalCapabilityObjective(w.workflowSnapshot.Definition)
+				strictWorkflowObjective = &additional
+			} else {
+				strictWorkflowObjective = &workflow.Objective{}
+			}
+		}
+		tsx.SetWorkflowObjectiveID(workflowIntent.ObjectiveID)
+		if ts != nil {
+			if description, goal, err := ts.Root(); err == nil {
+				workflowTaskValues["description"], workflowTaskValues["goal"] = description, goal
+			}
+		}
+		state, observed, err := collectWorkflowState(*w.workflowSnapshot, ts, taskID, w.workDir, workflowTaskValues)
+		if err != nil {
+			return "", tsx.Writes(), fmt.Errorf("workflow state unavailable; worker fails closed: %w", err)
+		}
+		if _, _, err := workflowObjectiveEligibility(*w.workflowSnapshot, state, workflowObjectiveID); err != nil {
+			return "", tsx.Writes(), fmt.Errorf("workflow objective is no longer eligible: %w", err)
+		}
+		workflowObserved = observed
+		tsx.SetWorkflowState(&state)
+	}
 	tsx.SetTaskID(taskID)
 	tsx.SetStatefulGuard(intercept.StatefulGuardFromContext(ctx))
 	coverageEnabled := coverageOn(as, taskID)
@@ -619,6 +669,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// are kept as usual.
 	base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	if strictWorkflowObjective != nil {
+		objective := strictWorkflowObjective
+		ctx = WithWorkflowCapabilityScope(ctx, WorkflowCapabilityScope{
+			Tools:      append(append([]string{}, objective.Capabilities.Tools...), objective.Capabilities.RequiredTools...),
+			Skills:     append(append([]string{}, objective.Capabilities.Skills...), objective.Capabilities.RequiredSkills...),
+			MCPServers: append([]string(nil), objective.Capabilities.MCPServers...),
+			MCPTools:   append([]string(nil), objective.Capabilities.MCPTools...),
+		})
+	}
 	// Worker-only loop guards: the failure-loop guard pauses the intent for
 	// operator input after three identical deterministic tool failures (#894);
 	// the engine's settle path handles ErrFailLoopDetected for this run.
@@ -632,6 +691,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
+	if strictWorkflowObjective != nil {
+		tools, def = filterStrictWorkflowTools(tools, def, *strictWorkflowObjective)
+	}
 
 	// The intent is the worker's [sole duty, an invariant across the whole run] → it
 	// goes into the system prompt together with the launch instruction and the raw
@@ -648,6 +710,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// This intent's dedicated work dir <workDir>/tasks/<taskID>/i<intentID> is created
 	// by the engine first.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	workflowArtifactBaseline := map[string]workflowArtifactFingerprint{}
+	if w.workflowSnapshot != nil {
+		if objective, ok := workflowObjective(w.workflowSnapshot, workflowObjectiveID); ok {
+			for name, output := range objective.Outputs {
+				_, fingerprint, _ := readWorkflowArtifactSnapshot(w.workDir, taskID, intent.ID, output.Artifact, workflowArtifactLimit(*w.workflowSnapshot))
+				workflowArtifactBaseline[name] = fingerprint
+			}
+		}
+	}
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
@@ -659,6 +730,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			overview = workerEnv.intro() + brief
 		} else {
 			overview += brief
+		}
+	}
+	if workflowBlock := renderWorkerWorkflowObjective(w.workflowSnapshot, intent, workflowObserved, workflowTaskValues, workerEnv); workflowBlock != "" {
+		if strings.TrimSpace(overview) == "" {
+			overview = workerEnv.intro() + workflowBlock
+		} else {
+			overview += workflowBlock
 		}
 	}
 	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
@@ -708,11 +786,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
 	}
+	workerTools := withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert)
+	if strictWorkflowObjective != nil {
+		workerTools, _ = filterStrictWorkflowTools(workerTools, def, *strictWorkflowObjective)
+	}
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert),
+		Tools:           workerTools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
@@ -834,5 +916,28 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
 	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	if err == nil && w.workflowSnapshot != nil {
+		if objective, ok := workflowObjective(w.workflowSnapshot, workflowObjectiveID); ok {
+			for name, output := range objective.Outputs {
+				_, fingerprint, err := readWorkflowArtifactSnapshot(w.workDir, taskID, intent.ID, output.Artifact, workflowArtifactLimit(*w.workflowSnapshot))
+				if err != nil || !fingerprint.Exists {
+					continue
+				}
+				before := workflowArtifactBaseline[name]
+				if before.Exists && before.Size == fingerprint.Size && before.SHA256 == fingerprint.SHA256 {
+					continue
+				}
+				metadata, err := json.Marshal(map[string]any{
+					"workflow_id": w.workflowSnapshot.Definition.ID, "workflow_version": w.workflowSnapshot.Definition.Version,
+					"objective_id": objective.ID, "output": name, "path": output.Artifact,
+					"sha256": fingerprint.SHA256, "size": fingerprint.Size,
+				})
+				if err != nil {
+					continue
+				}
+				emitWrap(db.Activity{Kind: "workflow_artifact", Summary: "Workflow output produced by the worker", Detail: output.Artifact, Metadata: metadata})
+			}
+		}
+	}
 	return reason, tsx.Writes(), err
 }

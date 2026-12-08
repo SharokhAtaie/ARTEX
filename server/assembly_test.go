@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -25,7 +26,7 @@ func hasSkillTool(tools []actool.CoreTool) bool {
 // packed into that agent's tool set (as the single Skill meta-tool) via the wired
 // ToolAugment hook. Skills live on disk under skillDir; visibility is a per-agent
 // (agent × skill_name) row keyed by the skill's directory name.
-func TestAssembleVisibleSkill(t *testing.T) {
+func TestAssembleVisibleSkillAndStrictWorkflowScope(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
@@ -89,5 +90,44 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	defer c2()
 	if !hasSkillTool(combined) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
+	}
+
+	// Strict workflow context narrows the worker's already-visible skills to
+	// those selected for this objective.
+	const hiddenSkill = "t-assemble-hidden"
+	if err := os.MkdirAll(filepath.Join(skillDir, hiddenSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, hiddenSkill, "SKILL.md"), []byte("---\nname: hidden\ndescription: hidden\n---\nhidden"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	worker, _ := pg.GetAgentByKey("worker")
+	if worker == nil {
+		t.Fatal("worker agent missing")
+	}
+	origWorkerSkills, _ := pg.AgentSkillNames(worker.ID)
+	origWorkerMCP, _ := pg.AgentVisible(worker.ID, "mcp")
+	if err := pg.SetAgentSkillVisibility(worker.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(worker.ID, origWorkerSkills) })
+	for _, id := range origWorkerMCP {
+		if err := pg.ToggleVisibility(worker.ID, "mcp", id, false); err != nil {
+			t.Fatal(err)
+		}
+		id := id
+		t.Cleanup(func() { _ = pg.ToggleVisibility(worker.ID, "mcp", id, true) })
+	}
+	for _, name := range []string{skillName, hiddenSkill} {
+		if err := pg.ToggleSkillVisibility(worker.ID, name, true); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pg.ToggleSkillVisibility(worker.ID, name, false) })
+	}
+	scope := agent.WorkflowCapabilityScope{Skills: []string{skillName}}
+	workerExtra, workerDef, workerCleanup := agent.ToolAugment()(agent.WithWorkflowCapabilityScope(context.Background(), scope), "worker")
+	defer workerCleanup()
+	if !hasSkillTool(workerExtra) || !strings.Contains(workerDef.SkillIndex, skillName) || strings.Contains(workerDef.SkillIndex, hiddenSkill) {
+		t.Fatalf("strict workflow skill visibility scope: skill_tool=%v index=%q", hasSkillTool(workerExtra), workerDef.SkillIndex)
 	}
 }

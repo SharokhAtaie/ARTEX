@@ -65,6 +65,9 @@ func (c secretColumn) idCol() string {
 	if c.setting != "" || c == colToolExec {
 		return "key"
 	}
+	if c == colWorkflowInputs {
+		return "task_id"
+	}
 	return "id"
 }
 
@@ -98,7 +101,8 @@ var (
 	colHookSource      = secretColumn{"traffic_tamper_hooks", "source", false, ""}
 	colHookVerMatchers = secretColumn{"traffic_tamper_hook_versions", "matchers", true, ""}
 	colHookVerSource   = secretColumn{"traffic_tamper_hook_versions", "source", false, ""}
-	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colLLMHeaders, colMCPEnv, colCredPass, colNotifConfig, colChatBridgeConfig, colToolExec, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colProxyPoolAddress}, secretSettingColumns()...)
+	colWorkflowInputs  = secretColumn{"task_workflows", "secret_inputs", false, ""}
+	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colLLMHeaders, colMCPEnv, colCredPass, colNotifConfig, colChatBridgeConfig, colToolExec, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colWorkflowInputs, colProxyPoolAddress}, secretSettingColumns()...)
 )
 
 // secretSettingKeys are the settings stored encrypted, AAD "settings.<key>".
@@ -545,11 +549,6 @@ func (d *DB) RotateSecretKey(ctx context.Context, oldKey, newKey []byte, invalid
 			newPwdVersion = cur + 1
 			if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES ('auth.password_version', $1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, fmt.Sprintf("%d", newPwdVersion)); err != nil {
 				return fmt.Errorf("bump auth.password_version: %w", err)
-			}
-			// The version bump already rejects every token; this also marks
-			// the session rows revoked, so they read as signed out.
-			if _, err := tx.ExecContext(ctx, `UPDATE user_sessions SET revoked_at=now() WHERE revoked_at IS NULL`); err != nil {
-				return fmt.Errorf("revoke sessions: %w", err)
 			}
 		}
 

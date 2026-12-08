@@ -10,16 +10,15 @@
 Self-hosted multi-agent offensive security. A planner explores, workers run real tools,
 and every finding stays bound to the assets and HTTP traffic that prove it.
 
-[![Release](https://badgen.net/github/release/BaaRai/ARTEX?label=release&color=6b34db)](https://github.com/BaaRai/ARTEX/releases)
+[![Release](https://img.shields.io/github/v/release/BaaRai/ARTEX?label=release&color=6b34db)](https://github.com/BaaRai/ARTEX/releases)
 [![License](https://img.shields.io/github/license/BaaRai/ARTEX?color=6b34db)](LICENSE)
-[![X](web/public/x-badge.svg)](https://x.com/racem_m3lm)
 [![CI](https://github.com/BaaRai/ARTEX/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BaaRai/ARTEX/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/BaaRai/ARTEX?color=6b34db)](go.mod)
 [![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh)
 
 [Quick start](#quick-start) · [Install guide](INSTALL.md) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Installation](#installation) · [Configuration](#configuration) · [Security](SECURITY.md)
 
-[![Join us on Discord](https://img.shields.io/badge/JOIN%20US%20ON-DISCORD-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh) [![Follow me on X](web/public/x-badge-big.svg)](https://x.com/racem_m3lm)
+[![Join us on Discord](https://img.shields.io/badge/JOIN%20US%20ON-DISCORD-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh)
 
 </div>
 
@@ -221,8 +220,10 @@ sequenceDiagram
 ### Durable attack chains, shared worker memory
 
 Real attack chains are multi-step and ordered (find an injection → get credentials → move
-laterally). The planner keeps a **todolist retained per task across wake-ups**: it records the
-chain once, then dispatches the next step only when its prerequisites are satisfied by facts.
+laterally). The planner keeps a **per-task todo scratchpad across planner wake-ups in the current
+process**: it records the chain once, then dispatches the next step when its prerequisites are
+satisfied by facts. Durable intents, goals, and facts live in the exploration graph; the scratchpad
+itself is not restored after a process restart.
 
 Workers can also **search each other's execution traces** (`search_all_worker_traces`,
 `list_worker_traces`, `get_worker_trace`). Observations that never became formal facts (an error
@@ -232,6 +233,27 @@ worker remains confined to the intent it claimed.
 ---
 
 ## Features
+
+### Reusable Workflows
+
+The **Workflows** section lets users define reusable methodologies with mandatory and optional
+objectives, prerequisites, typed inputs, existing ARTEX tool/skill/MCP references, artifact outputs,
+evidence checks, coverage-ledger requirements, and operator approvals. A Workflow attaches as an
+immutable snapshot to a normal ARTEX task. The existing planner remains the sole intent generator,
+and the existing workers, tool permissions, task budgets, sandbox, egress rules, evidence, and task
+lifecycle remain the only execution path.
+
+Adaptive mode allows bounded authorized exploration while keeping every mandatory objective open
+until its configured requirements pass. Strict mode rejects unassociated intents unless the
+definition explicitly allows them. Objective progress is separate from target investigation
+coverage: a satisfied Workflow does not mean all assets or vulnerability classes were tested.
+
+See [Workflow architecture and usage](docs/WORKFLOWS.md) and the [versioned schema](docs/WORKFLOW_SCHEMA.md).
+The existing planner `TodoWrite` list remains an editable in-memory scratchpad; workflow requirements
+are instead persisted as task snapshots and graph goals. See the [phase-zero benchmark](docs/workflow-benchmark.md)
+for the measured enforcement gap and the limits of the current experiment.
+Mandatory named-agent review is not supported until ARTEX has a trusted objective-attributed review
+record; validation rejects that requirement instead of accepting an agent claim.
 
 ### Evidence, not chat logs
 
@@ -1082,7 +1104,7 @@ shared todolist**.
 ```mermaid
 flowchart TB
   subgraph FE["Frontend Next.js (go:embed embedded single binary)"]
-    UI["Dashboard · Tasks · Assets · Coverage graph · Traffic · Workspace · System settings"]
+    UI["Dashboard · Tasks · Workflows · Assets · Coverage graph · Traffic · Workspace · System settings"]
   end
   subgraph SRV["server (Go net/http)"]
     API["REST /api/*  JWT auth  SSE"]
@@ -1094,6 +1116,7 @@ flowchart TB
     PL["planner  the planner (sole intent generator)"]
     WK["worker  executor ×N"]
     MA["mainagent  human-in-the-loop"]
+    WF["workflow definitions + deterministic requirement checks"]
   end
   subgraph DB["PostgreSQL"]
     AGRAPH["Asset graph  assets / companies / task_scope"]
@@ -1114,6 +1137,8 @@ flowchart TB
   API --> GO
   PL --> DB
   WK --> DB
+  WF --> PL
+  WF --> DB
   MA --> DB
   GO --> DB
   WK -->|"Bash / HTTP fully traced"| PROXY

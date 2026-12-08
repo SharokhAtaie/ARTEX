@@ -42,6 +42,8 @@ export interface Task {
   coverage_enabled?: boolean; // asset coverage feature switch (fixed at creation, on by default); false = do not compute/show coverage
   planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
   target_gate?: boolean; // target approval gate (opt-in; defaults on for scoped tasks); off = no network-target approval and no target rule enforcement
+  has_workflow?: boolean;
+  workflow_error?: string;
 }
 
 // TaskPlanning is the planner_progress row of GET /tasks/{id}.
@@ -69,6 +71,177 @@ export interface TaskTemplate {
   intercept_rules?: AssetInterceptRuleInput[]; // preset task-level interception/allow rules
   created_at: string;
   updated_at: string;
+}
+
+export type WorkflowPolicyMode = "adaptive" | "strict";
+
+export interface WorkflowValueSchema {
+  type: "object" | "array" | "string" | "number" | "integer" | "boolean";
+  description?: string;
+  required?: string[];
+  properties?: Record<string, WorkflowValueSchema>;
+  items?: WorkflowValueSchema;
+  enum?: unknown[];
+  default?: unknown;
+  secret?: boolean;
+}
+
+export interface WorkflowPredicate {
+  type:
+    | "objective_completed"
+    | "fact_exists"
+    | "artifact_exists"
+    | "tool_execution_succeeded"
+    | "coverage_record_exists"
+    | "operator_approved"
+    | "value_equals"
+    | "number_compare"
+    | "and"
+    | "or"
+    | "not"
+    | "review_exists";
+  objective_id?: string;
+  tool?: string;
+  source?: string;
+  contains?: string;
+  artifact?: string;
+  surface?: string;
+  risk_area?: string;
+  outcome?: string;
+  decision?: string;
+  reference?: string;
+  operator?: "gt" | "gte" | "lt" | "lte";
+  value?: unknown;
+  children?: WorkflowPredicate[];
+}
+
+export interface WorkflowObjective {
+  id: string;
+  name: string;
+  description?: string;
+  instructions?: string;
+  required?: boolean;
+  depends_on?: string[];
+  when?: WorkflowPredicate;
+  capabilities?: {
+    tools?: string[];
+    required_tools?: string[];
+    skills?: string[];
+    required_skills?: string[];
+    agents?: string[];
+    required_agents?: string[];
+    mcp_servers?: string[];
+    mcp_tools?: string[];
+  };
+  inputs?: Record<string, string>;
+  outputs?: Record<string, { artifact: string; schema?: WorkflowValueSchema }>;
+  completion?: WorkflowPredicate;
+  failure?: "block" | "continue" | "stop";
+  approval?: { required: boolean; question: string; decision?: string };
+}
+
+export interface WorkflowDefinition {
+  api_version: "artex/workflow/v1";
+  schema_version?: number;
+  id: string;
+  name: string;
+  description: string;
+  goal?: string;
+  version: string;
+  tags?: string[];
+  category?: string;
+  enabled: boolean;
+  inputs?: WorkflowValueSchema;
+  policy: { mode: WorkflowPolicyMode; allow_additional_intents?: boolean };
+  resources?: { max_intents?: number; max_artifact_bytes?: number };
+  objectives: WorkflowObjective[];
+}
+
+export interface WorkflowRecord {
+  id: number;
+  workflow_id: string;
+  name: string;
+  description: string;
+  definition: WorkflowDefinition;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowObjectiveState {
+  id: string;
+  name: string;
+  required: boolean;
+  status:
+    | "pending"
+    | "eligible"
+    | "blocked"
+    | "in_progress"
+    | "satisfied"
+    | "failed"
+    | "not_applicable"
+    | "waived"
+    | "cancelled"
+    | string;
+  blocked_by?: string[];
+  missing?: string[];
+  intent_ids?: string[];
+  tool_executions?: Array<{ record_id: number; name: string; success: boolean }>;
+  evidence?: Array<{ id: number; summary: string; source: string; verified: boolean }>;
+  artifacts?: Array<{
+    name: string;
+    path?: string;
+    exists: boolean;
+    produced: boolean;
+    valid: boolean;
+    message?: string;
+  }>;
+  coverage_records?: Array<{
+    record_id: number;
+    surface: string;
+    risk_area: string;
+    outcome: string;
+    evidence?: string;
+    reason?: string;
+  }>;
+  waiver?: { actor: string; reason: string };
+}
+
+export interface WorkflowState {
+  workflow_id: string;
+  name: string;
+  version: string;
+  mode: WorkflowPolicyMode;
+  satisfied: boolean;
+  objectives: WorkflowObjectiveState[];
+}
+
+export interface TaskWorkflowStatus {
+  available: boolean;
+  error?: string;
+  workflow_id?: string;
+  name?: string;
+  version?: string;
+  mode?: WorkflowPolicyMode;
+  state?: WorkflowState;
+}
+
+export interface WorkflowValidationError {
+  objective_id?: string;
+  field: string;
+  message: string;
+}
+
+export interface WorkflowValidationResult {
+  valid: boolean;
+  errors: WorkflowValidationError[];
+  definition: WorkflowDefinition;
+}
+
+export interface WorkflowCapabilitySummary {
+  agents: Array<{ key: string; name: string; enabled: boolean; role: string }>;
+  tools: Array<{ key: string; system: boolean; enabled: boolean; kind: string; agents: string[]; description: string }>;
+  mcp: Array<{ id: number; name: string; enabled: boolean; transport: string; tools: string[] }>;
+  skills: Array<{ name: string; description: string; mcps: string[] }>;
 }
 
 export interface DeleteTaskOptions {

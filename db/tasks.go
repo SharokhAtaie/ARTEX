@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+
+	"github.com/Autumn-27/artex/workflow"
 )
 
 // Task is a row in the task registry (1:1 with an exploration).
@@ -62,6 +64,7 @@ type Task struct {
 	// situation view (the scope field is still kept). company associations (task_scope kind=company)
 	// are unrelated to this switch and never affected. See db/task_scope.go.
 	CoverageEnabled bool `json:"coverage_enabled"`
+	HasWorkflow     bool `json:"has_workflow"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -181,6 +184,10 @@ type TaskCreateOptions struct {
 	// defaults ON for any task with a scope (CompanyIDs or InterceptRules) and
 	// OFF for unscoped tasks; pass an explicit false pointer to opt out.
 	TargetGate *bool
+	// WorkflowSnapshot is the immutable workflow definition + validated inputs
+	// selected for this task. Empty preserves ordinary task behavior.
+	WorkflowSnapshot     json.RawMessage
+	WorkflowDefinitionID int64
 	// CompanyScopeByAgent marks CompanyIDs supplied by an LLM orchestration tool
 	// (spawn_task) rather than an authenticated operator. The link is inserted
 	// approved_by_operator=false (coverage-only), except for a company whose
@@ -210,6 +217,31 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		return nil, err
 	}
 	opts.CompanyIDs = companyIDs
+	var workflowSnapshot *workflow.TaskSnapshot
+	if len(opts.WorkflowSnapshot) > 0 {
+		if len(opts.WorkflowSnapshot) > workflow.MaxDefinitionBytes+(64<<10) {
+			return nil, fmt.Errorf("%w: workflow task snapshot exceeds the size limit", ErrWorkflowSnapshot)
+		}
+		var snapshot workflow.TaskSnapshot
+		if err := json.Unmarshal(opts.WorkflowSnapshot, &snapshot); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrWorkflowSnapshot, err)
+		}
+		validated, err := workflow.NewTaskSnapshot(snapshot.Definition, snapshot.Inputs)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrWorkflowSnapshot, err)
+		}
+		validated.PolicyMode = snapshot.PolicyMode
+		snapshot = validated
+		if !snapshot.Definition.Enabled {
+			return nil, ErrWorkflowDisabled
+		}
+		if opts.WorkflowDefinitionID <= 0 {
+			return nil, fmt.Errorf("%w: saved workflow definition id is required", ErrWorkflowSnapshot)
+		}
+		workflowSnapshot = &snapshot
+	} else if opts.WorkflowDefinitionID != 0 {
+		return nil, fmt.Errorf("%w: workflow definition id requires a snapshot", ErrWorkflowSnapshot)
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -229,9 +261,10 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		"description": description,
 		"goal":        goal,
 	})
-	if _, err := tx.Exec(`
+	var originFactID int64
+	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); err != nil {
+	VALUES ($1, 'fact', $2, 0, 'origin', 'system') RETURNING id`, expID, string(originPayload)).Scan(&originFactID); err != nil {
 		return nil, err
 	}
 	if opts.TimeoutSeconds < 0 {
@@ -270,6 +303,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		PlanQuietMode:   quietMode,
 		CoverageEnabled: coverageEnabled,
+		HasWorkflow:     workflowSnapshot != nil,
 	}
 	rotate := false
 	if opts.LLMRotate != nil {
@@ -301,6 +335,11 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
 		return nil, err
+	}
+	if workflowSnapshot != nil {
+		if err := insertTaskWorkflow(tx, t.ID, opts.WorkflowDefinitionID, expID, originFactID, *workflowSnapshot); err != nil {
+			return nil, err
+		}
 	}
 	if len(opts.LLMProfileIDs) == 0 {
 		t.LLMFailoverState = "default"
@@ -491,11 +530,12 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate,
+EXISTS(SELECT 1 FROM task_workflows workflow WHERE workflow.task_id=tasks.id)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.HasWorkflow); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil

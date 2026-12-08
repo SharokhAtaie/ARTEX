@@ -13,6 +13,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -42,6 +43,8 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		if err != nil || a == nil {
 			return nil, agent.DeferredInfo{}, nil
 		}
+		workflowScope, scopedWorkflow := agent.WorkflowCapabilityScopeFrom(ctx)
+		scopedWorkflow = scopedWorkflow && (agentKey == "worker" || agentKey == "planner")
 		var extra []actool.CoreTool
 
 		// --- skills & MCP: Auto is a pure orchestration agent and never receives
@@ -54,6 +57,19 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		globalSet := map[string]bool{}
 		if agentKey != "auto" {
 			if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
+				if scopedWorkflow {
+					allowedSkills := make(map[string]bool, len(workflowScope.Skills))
+					for _, name := range workflowScope.Skills {
+						allowedSkills[name] = true
+					}
+					filtered := names[:0]
+					for _, name := range names {
+						if allowedSkills[name] {
+							filtered = append(filtered, name)
+						}
+					}
+					names = filtered
+				}
 				nameSet := make(map[string]bool, len(names))
 				for _, n := range names {
 					nameSet[n] = true
@@ -94,6 +110,9 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					continue
 				}
 				directVisible := want[m.ID]
+				if directVisible && scopedWorkflow && !workflowMCPAllowed(workflowScope, m.Name) {
+					directVisible = false
+				}
 				skillGated := gated[m.Name]
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
@@ -101,7 +120,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				// The browser MCP drives the shared browser the operator can watch and
 				// take over, instead of a private headless one (sharedbrowser.go).
 				dial, shared := m, false
-				if browser != nil && !sandboxBlocksStdioMCP(m) && isSharedBrowserMCP(m) {
+				if agent.SandboxRequired() && (m.Transport == "" || m.Transport == "stdio") {
+					log.Printf("[sandbox] skipping local stdio MCP %q on panel (ARTEX_SANDBOX=required: panel never runs local agent subprocesses)", m.Name)
+					continue
+				}
+				if browser != nil && isSharedBrowserMCP(m) {
 					if agent.SandboxRequired() && !sharedBrowserAllowedInSandbox(ctx, m) {
 						log.Printf("[sandbox] skipping direct-network shared browser MCP %q (ARTEX_SANDBOX=required requires target_gate=on or explicit browser/egress proxy)", m.Name)
 						continue
@@ -247,6 +270,21 @@ func idSet(ids []int64) map[int64]bool {
 		m[id] = true
 	}
 	return m
+}
+
+func workflowMCPAllowed(scope agent.WorkflowCapabilityScope, server string) bool {
+	for _, name := range scope.MCPServers {
+		if name == server {
+			return true
+		}
+	}
+	prefix := mcphttp.ToolName(server, "")
+	for _, name := range append(append([]string{}, scope.Tools...), scope.MCPTools...) {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // seedPrompts writes each built-in agent's code-default prompt body into

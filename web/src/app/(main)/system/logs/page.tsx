@@ -4,7 +4,6 @@ import * as React from "react";
 
 import { toast } from "sonner";
 
-import { ScrollToEndArea } from "@/components/scroll-to-bottom-button";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t } from "@/i18n";
@@ -85,6 +84,8 @@ export default function LogsPage() {
   const { lines, paused, hasMore } = state;
   const { q, level } = state.filters;
   const loadingHistory = state.requests.history.pending;
+  const bottom = React.useRef<HTMLDivElement>(null);
+  const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
 
@@ -148,6 +149,11 @@ export default function LogsPage() {
     );
   }, [lines, q, level]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll to bottom whenever filtered lines change.
+  React.useEffect(() => {
+    if (stick.current && !paused) bottom.current?.scrollIntoView();
+  }, [filtered, paused]);
+
   const counts = React.useMemo(() => {
     let warn = 0,
       error = 0;
@@ -205,11 +211,12 @@ export default function LogsPage() {
           </span>
         </div>
 
-        <ScrollToEndArea
-          autoScroll={!paused}
-          contentKey={filtered}
-          className="h-[calc(100vh-14rem)] rounded-lg border bg-card"
-          viewportClassName="p-2 font-mono text-xs leading-relaxed"
+        <div
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          }}
+          className="h-[calc(100vh-14rem)] overflow-auto rounded-lg border bg-card p-2 font-mono text-xs leading-relaxed"
         >
           {hasMore && (
             <div className="flex justify-center py-2">
@@ -242,7 +249,8 @@ export default function LogsPage() {
               );
             })
           )}
-        </ScrollToEndArea>
+          <div ref={bottom} />
+        </div>
       </div>
     </div>
   );

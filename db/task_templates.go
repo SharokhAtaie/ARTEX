@@ -186,7 +186,7 @@ RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Goal, in.Categor
 
 // ListTaskTemplates returns the most recently maintained templates first.
 func (d *DB) ListTaskTemplates() ([]*TaskTemplate, error) {
-	rows, err := d.Query(`SELECT ` + taskTemplateCols + ` FROM task_templates ORDER BY updated_at DESC, id DESC`)
+	rows, err := d.Query(`SELECT ` + taskTemplateCols + ` FROM task_templates WHERE kind='template' ORDER BY updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +204,7 @@ func (d *DB) ListTaskTemplates() ([]*TaskTemplate, error) {
 
 // GetTaskTemplate returns nil when id does not exist.
 func (d *DB) GetTaskTemplate(id int64) (*TaskTemplate, error) {
-	t, err := scanTaskTemplate(d.QueryRow(`SELECT `+taskTemplateCols+` FROM task_templates WHERE id=$1`, id))
+	t, err := scanTaskTemplate(d.QueryRow(`SELECT `+taskTemplateCols+` FROM task_templates WHERE id=$1 AND kind='template'`, id))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -244,7 +244,7 @@ SET name=CASE WHEN $2 THEN $3::text ELSE name END,
     goal=CASE WHEN $7 THEN $8::text ELSE goal END,
     category_id=CASE WHEN $9 THEN $10::bigint ELSE category_id END,
     intercept_rules=CASE WHEN $11 THEN $12::jsonb ELSE intercept_rules END
-WHERE id=$1
+WHERE id=$1 AND kind='template'
 RETURNING `+taskTemplateCols,
 		id,
 		patch.Name != nil, patch.Name, nkey,
@@ -267,7 +267,7 @@ RETURNING `+taskTemplateCols,
 
 // DeleteTaskTemplate deletes one preset and reports whether it existed.
 func (d *DB) DeleteTaskTemplate(id int64) (bool, error) {
-	result, err := d.Exec(`DELETE FROM task_templates WHERE id=$1`, id)
+	result, err := d.Exec(`DELETE FROM task_templates WHERE id=$1 AND kind='template'`, id)
 	if err != nil {
 		return false, err
 	}
